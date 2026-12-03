@@ -57,8 +57,8 @@ Base URL：`https://linx-api-78i.pages.dev`（生产）。CORS `allow_origins=["
 | DELETE | `/api/comments/{comment_id}` | 本人 `comment:delete:own` 或 `comment:delete:any` | — | `{id, deleted_comments}` |
 | POST | `/api/activity` | `activity:write:self` | `{events: 1-50 条}` | `{accepted}` |
 | POST | `/api/activity/visitor` | 公开 | `{events: 1-20 条}` | `{accepted}` |
-| POST | `/api/clips` | 登录 | `{title ≤80（默认空）, body 1-20000}` | 201 `{code, title, body, created_at, expires_at}` |
-| GET | `/api/clips/{code}` | 公开 | `code` 必须是 uuid4 的 32 位十六进制 | `{code, title, body, created_at, expires_at}` |
+| POST | `/api/clips` | 登录 | `{title ≤80（默认空）, body 1-20000}` | 201 `{code, title, body, created_at, expires_at, can_revoke: true}` |
+| GET | `/api/clips/{code}` | 公开（token 可选） | `code` 必须是 uuid4 的 32 位十六进制 | `{code, title, body, created_at, expires_at, can_revoke}`；`can_revoke` = 你能不能撤（与 `DELETE` 同一判断）；无效/过期 token 按匿名处理，不报 401 |
 | DELETE | `/api/clips/{code}` | 本人 `clip:delete:own` 或 `clip:delete:any` | — | `{code}` |
 | GET | `/api/resumes/current` | 公开 | — | `ResumePublicOut`；没有默认简历时 404 |
 | GET | `/api/resumes/shared/{code}` | 公开 | `code` 为 12 位 `[A-Za-z0-9_-]` | `ResumePublicOut`；过期/撤销/简历已删统一 404 |
@@ -169,6 +169,22 @@ Base URL：`https://linx-api-78i.pages.dev`（生产）。CORS `allow_origins=["
 `PUBLIC` 是描述未登录读权限的伪角色（`post:read:any`、`comment:read:any`），
 从不通过 `/api/auth/me` 下发。`/api/memos` 与 `POST /clips` 不设权限码：登录即可，
 归属由 token 决定（别人的 memo 一律回答 `404`，不区分「存在但无权」）。
+
+`GET /clips/{code}` 是唯一「公开读 + 可选身份」的端点：token 只用来算
+`can_revoke`，不改变可见性，也**不返回 `owner_id`**——布尔值够用，而把归属
+写进响应等于向每个拿到链接的人透露「这条是谁发的」。
+
+为什么只有一个布尔、没有单独报「是不是我发的」：撤销对本人和持
+`clip:delete:any` 的人是完全相同的动作，前端也共用同一套文案，多一个字段只会
+多一个没人读的分支。同理也不回 `permissions` 数组让前端自己算——前端不知
+`owner_id`，算不出 `own` 那一半，结论必须由后端给。
+
+`can_revoke` 由 `deps.resource_permitted` 算出，`ensure_resource_permission`
+用的也是它，所以按钮和动作永远同源，不会出现「按钮在、点了 403」。判断里
+**没有任何角色名**：`clip:delete:own` / `clip:delete:any` 挂在
+`core/permissions.py` 的角色表上，改谁能撤只改那张表（或下发新权限码），
+前端也不需要写 `role === 'admin'`。`get_optional_user` 把无效/过期 token 一律
+降级为匿名，避免主人自己因 token 过期反而看不到内容。
 
 ## 限流
 

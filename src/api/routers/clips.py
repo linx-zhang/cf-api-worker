@@ -31,6 +31,8 @@ from api.deps import (
     ensure_resource_permission,
     get_current_user,
     get_db,
+    get_optional_user,
+    resource_permitted,
 )
 from api.models import ClipIn, ClipOut
 from api.responses import ApiError, success
@@ -89,13 +91,27 @@ def _checked_code(raw: str) -> str:
     return code
 
 
-def _clip_out(code: str, value: dict) -> dict:
+def _clip_out(code: str, value: dict, viewer: dict | None = None) -> dict:
+    """Serialize one snippet from ``viewer``'s point of view.
+
+    One question, one field: ``can_revoke`` says whether this viewer may revoke,
+    answered by the very predicate ``revoke_clip`` enforces — so an admin gets
+    the button on someone else's snippet for the same reason the DELETE works.
+    Whether the viewer *authored* it is not reported: the action and its wording
+    are identical either way, and the field would only invite a second branch.
+
+    ``owner_id`` never leaves this function: a boolean is enough to decide what
+    to render, and shipping the owner would tell every reader who published it.
+    """
+    owner_id = value.get("owner_id")
     return ClipOut(
         code=code,
         title=value.get("title", ""),
         body=value.get("body", ""),
         created_at=value.get("created_at", ""),
         expires_at=value.get("expires_at", ""),
+        can_revoke=viewer is not None
+        and resource_permitted(viewer, owner_id, CLIP_DELETE_OWN, CLIP_DELETE_ANY),
     ).model_dump()
 
 
@@ -146,7 +162,8 @@ async def create_clip(
     }
     await cache.set(code, value, CLIP_TTL_SECONDS)
     return success(
-        _clip_out(code, value),
+        # 刚创建的一定能撤，直接给结论，省得前端再发一次读请求
+        _clip_out(code, value, user),
         status_code=status.HTTP_201_CREATED,
         detail=DETAIL_CLIP_CREATED,
     )
@@ -156,9 +173,16 @@ async def create_clip(
 async def read_clip(
     code: str,
     request: Request,
+    user: dict | None = Depends(get_optional_user),
     db: Database = Depends(get_db),
 ) -> JSONResponse:
-    """Public read: anyone with the code can open the snippet until it expires."""
+    """Public read: anyone with the code can open the snippet until it expires.
+
+    A token is optional and only adds ``can_revoke``: the owner opening their own
+    link from anywhere gets the revoke button, and so does anyone holding
+    ``clip:delete:any``. An expired token degrades to the same anonymous read
+    instead of a 401.
+    """
     checked = _checked_code(code)
     cache = _cache(db)
     window, ttl = _read_window()
@@ -175,7 +199,7 @@ async def read_clip(
     value = await cache.get(checked)
     if value is None:
         raise ApiError(CODE_NOT_FOUND, DETAIL_CLIP_NOT_FOUND, status.HTTP_404_NOT_FOUND)
-    return success(_clip_out(checked, value))
+    return success(_clip_out(checked, value, user))
 
 
 @router.delete("/{code}")

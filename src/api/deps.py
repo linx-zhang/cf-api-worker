@@ -104,6 +104,30 @@ async def get_current_user(
     return user
 
 
+async def get_optional_user(
+    request: Request,
+    db: Database = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> dict | None:
+    """Resolve the caller when a token is present, but never block without one.
+
+    Public reads that also want to report "can this caller act on it" use this
+    instead of :func:`get_current_user`. A missing, expired or revoked token
+    degrades to anonymous rather than 401: the content is readable either way,
+    and the only thing lost is the caller's own revoke button. Errors other than
+    401 still propagate,
+    so a broken request does not hide behind a silent anonymous read.
+    """
+    if not request.headers.get("authorization"):
+        return None
+    try:
+        return await get_current_user(request, db, settings)
+    except ApiError as exc:
+        if exc.status_code == status.HTTP_401_UNAUTHORIZED:
+            return None
+        raise
+
+
 def _forbidden() -> ApiError:
     return ApiError(CODE_FORBIDDEN, DETAIL_FORBIDDEN, status.HTTP_403_FORBIDDEN)
 
@@ -119,13 +143,28 @@ def require_permission(code: str):
     return dependency
 
 
+def resource_permitted(user: dict, owner_id: int | None, own_code: str, any_code: str) -> bool:
+    """Whether ``user`` may act on a resource owned by ``owner_id``.
+
+    The single predicate behind both answers a client needs: ``ensure_*`` raises
+    when it is False, and read endpoints report it as ``can_revoke`` when it is
+    True. Keeping one function means a button can never appear on a page whose
+    action would then answer 403.
+    """
+    if (
+        owner_id is not None
+        and owner_id == user["id"]
+        and has_permission(user["role"], own_code)
+    ):
+        return True
+    return has_permission(user["role"], any_code)
+
+
 def ensure_resource_permission(
     user: dict, owner_id: int, own_code: str, any_code: str
 ) -> None:
     """Authorize an ownership-scoped action, raising 403 when not allowed."""
-    if owner_id == user["id"] and has_permission(user["role"], own_code):
-        return
-    if has_permission(user["role"], any_code):
+    if resource_permitted(user, owner_id, own_code, any_code):
         return
     raise _forbidden()
 
