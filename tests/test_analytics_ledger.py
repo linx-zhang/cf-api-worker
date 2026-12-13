@@ -1,11 +1,12 @@
-"""账本编排层：冷启动、增量折叠、超长尾巴兜底、以及和参考实现的一致性。
+"""账本存储层：按天分行、幂等重算、以及和参考实现的一致性。
 
-关键断言是「一致」：``load_summary``（账本路径）的结果必须和
+关键断言仍然是「一致」：``load_summary``（按天分行路径）的结果必须和
 ``build_summary``（全量扫表的参考实现）**完全相等**。这条断言是整条改动
 唯一能证明"新路径没算错"的证据——比逐字段看代码可靠。
 
 ``FakeCache`` 故意把 ``get_or_set`` 实现成"每次都重算"，这样每个用例都真的
-走到账本 + 尾巴合并，而不是被 60 秒缓存挡住。
+走到日行重算，而不是被 60 秒缓存挡住；同时记录每个 key 的 timeout，用来断言
+日行用的是"窗口 + 5 天"的过期时间（清理交给已有的过期清理任务）。
 """
 
 from __future__ import annotations
@@ -17,25 +18,39 @@ from api.app import app
 from api.deps import get_db
 from services.analytics import ANALYTICS_WINDOW_DAYS, build_summary
 from services.analytics_ledger import (
-    LEDGER_KEY,
+    DAY_KEY_PREFIX,
+    DAY_TTL_SECONDS,
+    MARKER_KEY,
+    PROFILES_KEY,
     beijing_today,
+    day_key,
     load_summary,
     refresh_ledger,
+    utc_bounds,
 )
 from services.analytics_merge import window_start
 
 
 class FakeCache:
-    """只实现账本用到的三个方法；``get_or_set`` 不缓存，逼出真实计算。"""
+    """只实现账本用到的方法；``get_or_set`` 不缓存，逼出真实计算。"""
 
     def __init__(self):
         self.store: dict = {}
+        self.ttl: dict = {}
 
     async def get(self, key, default=None):
         return self.store.get(key, default)
 
     async def set(self, key, value, timeout=300):
         self.store[key] = value
+        self.ttl[key] = timeout
+
+    async def get_prefix(self, prefix, default=None, limit=500):
+        return {
+            key[len(prefix):]: value
+            for key, value in self.store.items()
+            if key.startswith(prefix)
+        }
 
     async def get_or_set(self, key, default, timeout=300):
         value = default() if callable(default) else default
@@ -114,12 +129,23 @@ def run(coro):
 
 
 def assert_matches_reference(api, days: int = 7) -> dict:
-    """账本路径 vs 参考实现，逐字段相等。"""
+    """日行路径 vs 参考实现，逐字段相等。"""
     db = db_of(api)
     summary = run(load_summary(db, days, cache=FakeCache()))
     reference = run(build_summary(db, days))
     assert summary == reference
     return summary
+
+
+def day_keys(cache: FakeCache) -> list[str]:
+    return sorted(key for key in cache.store if key.startswith(DAY_KEY_PREFIX))
+
+
+def max_id(api) -> int:
+    row = api.conn.execute(
+        "SELECT COALESCE(MAX(id), 0) AS max_id FROM activity_events"
+    ).fetchone()
+    return int(row["max_id"])
 
 
 def test_cold_start_matches_reference(api):
@@ -130,23 +156,38 @@ def test_cold_start_matches_reference(api):
     assert len(summary["series"]) >= 1
 
 
+def test_day_rows_are_one_per_day_and_expire_with_the_window(api):
+    user_id = api.seed_user("a@b.c", role="admin")
+    db = db_of(api)
+    cache = FakeCache()
+    seed_mixed_activity(api, user_id)
+    run(load_summary(db, 7, cache=cache))
+
+    keys = day_keys(cache)
+    assert keys, "冷启动应该写出至少一行日数据"
+    # 一天一行，且每行都以日期结尾
+    assert all(key.rsplit(":", 1)[1].count("-") == 2 for key in keys)
+    # 过期时间 = 窗口 + 5 天：清理交给已有的「删过期缓存」任务，不再写专用 SQL
+    assert all(cache.ttl[key] == DAY_TTL_SECONDS for key in keys)
+    assert DAY_TTL_SECONDS > ANALYTICS_WINDOW_DAYS * 24 * 3600
+
+
 def test_tail_fold_matches_reference(api):
     user_id = api.seed_user("a@b.c", role="admin")
     db = db_of(api)
     cache = FakeCache()
     seed_mixed_activity(api, user_id)
     run(load_summary(db, 7, cache=cache))
-    # 冷启动之后新来三条：一次读取就应该把它们折进来
+    # 冷启动之后新来三条：一次读取就应该把它们算进当天
     add_event(api, user_id=user_id, path="/tools", minutes_ago=10)
     add_event(api, ip="1.2.3.4", path="/tools", minutes_ago=8)
     add_event(api, ip="9.9.9.9", path="/", minutes_ago=6)
 
     summary = run(load_summary(db, 7, cache=cache))
-    reference = run(build_summary(db, 7))
-    assert summary == reference
+    assert summary == run(build_summary(db, 7))
 
 
-def test_persisted_ledger_then_tail_matches_reference(api):
+def test_persisted_days_then_tail_matches_reference(api):
     user_id = api.seed_user("a@b.c", role="admin")
     db = db_of(api)
     cache = FakeCache()
@@ -158,57 +199,71 @@ def test_persisted_ledger_then_tail_matches_reference(api):
     assert summary == run(build_summary(db, 30))
 
 
-def test_read_path_never_advances_the_persisted_cursor(api):
+def test_recomputing_a_day_is_idempotent(api):
+    """重复重算同一天不能翻倍：这是替代「cursor 只前进一次」的那条保证。"""
+    user_id = api.seed_user("a@b.c", role="admin")
+    db = db_of(api)
+    cache = FakeCache()
+    seed_mixed_activity(api, user_id)
+    first = run(load_summary(db, 7, cache=cache))
+    # 把 marker 抹掉，强制下一次读把同一天再算一遍
+    del cache.store[MARKER_KEY]
+    second = run(load_summary(db, 7, cache=cache))
+    assert second == first
+    assert second == run(build_summary(db, 7))
+
+
+def test_marker_advances_only_on_write(api):
     user_id = api.seed_user("a@b.c", role="admin")
     db = db_of(api)
     cache = FakeCache()
     seed_mixed_activity(api, user_id)
     run(load_summary(db, 7, cache=cache))
-    cursor_after_cold = cache.store[LEDGER_KEY]["cursor"]
+    assert cache.store[MARKER_KEY]["max_id"] == max_id(api)
 
-    add_event(api, ip="7.7.7.7", path="/", minutes_ago=2)
+    # 没有新事件：再读一次不该动 marker，也不该重写日行
+    before = dict(cache.store)
     run(load_summary(db, 7, cache=cache))
-    # 折叠结果只用于本次响应，不落盘：并发读之间不会互相覆盖
-    assert cache.store[LEDGER_KEY]["cursor"] == cursor_after_cold
+    assert cache.store[MARKER_KEY] == before[MARKER_KEY]
 
 
-def test_oversized_tail_triggers_rebuild(api):
+def test_burst_across_days_still_matches_reference(api):
     user_id = api.seed_user("a@b.c", role="admin")
     db = db_of(api)
     cache = FakeCache()
     seed_mixed_activity(api, user_id)
     run(load_summary(db, 7, cache=cache))
+    # 500 多行、跨三天：明细被 cap 时折线和总数仍要正确
     for index in range(520):
-        add_event(api, ip=f"10.0.{index // 250}.{index % 250}", path="/wiki", minutes_ago=3)
+        add_event(
+            api,
+            ip=f"10.0.{index // 250}.{index % 250}",
+            path="/wiki" if index % 2 else "/blog",
+            minutes_ago=3 + (index % 3) * 24 * 60,
+        )
 
     summary = run(load_summary(db, 30, cache=cache))
-    reference = run(build_summary(db, 30))
-    assert summary == reference
-
-    # 读路径不落盘：超长尾巴触发的重建只服务本次响应
-    assert cache.store[LEDGER_KEY]["cursor"] < max_id(api)
-    # 下一次定时折叠会把 cursor 追平，且不再重复折叠
-    folded = run(refresh_ledger(db, cache=cache))
-    assert folded["cursor"] == max_id(api)
-    # 尾巴依旧超限，所以记一次「重建」而不是逐行折叠
-    assert folded["rebuilt"] is True
+    assert summary == run(build_summary(db, 30))
+    marker = cache.store[MARKER_KEY]
+    assert marker["max_id"] == max_id(api)
+    # marker 记着"哪些天应该有行"，删掉的行才能在读路径上被修回来
+    assert sorted(marker["days"]) == [
+        key[len(DAY_KEY_PREFIX):] for key in day_keys(cache)
+    ]
 
 
-def max_id(api) -> int:
-    row = api.conn.execute("SELECT COALESCE(MAX(id), 0) AS max_id FROM activity_events").fetchone()
-    return int(row["max_id"])
-
-
-def test_missing_ledger_rebuilds_from_scratch(api):
+def test_missing_day_row_is_rebuilt_on_read(api):
     user_id = api.seed_user("a@b.c", role="admin")
     db = db_of(api)
     cache = FakeCache()
     seed_mixed_activity(api, user_id)
     run(load_summary(db, 7, cache=cache))
-    del cache.store[LEDGER_KEY]
+    gone = day_keys(cache)[-1]
+    del cache.store[gone]
+
     summary = run(load_summary(db, 7, cache=cache))
     assert summary == run(build_summary(db, 7))
-    assert LEDGER_KEY in cache.store
+    assert gone in cache.store
 
 
 def test_refresh_reports_what_it_folded(api):
@@ -218,15 +273,30 @@ def test_refresh_reports_what_it_folded(api):
     seed_mixed_activity(api, user_id)
 
     first = run(refresh_ledger(db, cache=cache))
-    assert first["rebuilt"] is True  # 冷启动走全量
+    assert first["rebuilt"] is True  # 冷启动：marker 不存在
     assert first["cursor"] == max_id(api)
     assert first["days"] == 1 or first["days"] == 2
 
     add_event(api, ip="2.2.2.2", path="/wiki", minutes_ago=1)
     second = run(refresh_ledger(db, cache=cache))
     assert second["rebuilt"] is False
-    assert second["folded"] == 1
+    assert second["folded"] == 1  # 只有「今天」被重算
     assert second["cursor"] == max_id(api)
+
+
+def test_profiles_row_is_capped_and_kept_out_of_day_rows(api):
+    api.seed_user("a@b.c", role="admin")
+    db = db_of(api)
+    cache = FakeCache()
+    for index in range(5):
+        add_event(api, ip=f"1.1.1.{index}", path="/wiki", minutes_ago=5 + index)
+
+    run(load_summary(db, 7, cache=cache))
+    profiles = cache.store[PROFILES_KEY]
+    assert set(profiles) == {f"ip:1.1.1.{index}" for index in range(5)}
+    # 档案不重复进日行（否则 30 天窗口会存 30 份城市/国家）
+    for row in run(cache.get_prefix(DAY_KEY_PREFIX)).values():
+        assert "user_email" not in (row.get("cells") or {}).get("ip:1.1.1.0", {})
 
 
 def test_empty_site_reports_zeros_not_an_error(api):
@@ -260,9 +330,12 @@ def test_window_boundary_drops_old_days_from_the_series(api):
         (user_id,),
     )
     db = db_of(api)
-    summary = run(load_summary(db, 30, cache=FakeCache()))
+    cache = FakeCache()
+    summary = run(load_summary(db, 30, cache=cache))
     assert summary == run(build_summary(db, 30))
     assert len(summary["series"]) == 1
+    # 窗口外的天不写日行：它反正也快被 retention 删掉了
+    assert day_keys(cache) == [day_key(beijing_today())]
 
 
 def test_event_before_the_first_bucket_is_invisible_to_both(api):
@@ -307,6 +380,13 @@ def test_narrow_window_reports_its_own_actor_totals(api):
     narrow_actor = next(a for a in narrow["actors"] if a["key"] == f"u:{user_id}")
     assert wide_actor["page_views"] == narrow_actor["page_views"] + 1
     assert [p["path"] for p in narrow_actor["paths"]] == ["/wiki"]
+
+
+def test_utc_bounds_cover_exactly_one_beijing_day():
+    start, end = utc_bounds("2026-12-13")
+    # 北京 12-13 00:00 == UTC 12-12 16:00
+    assert start == "2026-12-12 16:00:00"
+    assert end == "2026-12-13 16:00:00"
 
 
 def test_beijing_today_shifts_by_eight_hours():

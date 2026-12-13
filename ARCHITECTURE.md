@@ -129,7 +129,7 @@ uv run --frozen python scripts/check-layers.py
 | `tests/test_memos.py` | 备忘录 CRUD、月历窗口、`undated` |
 | `tests/test_consumables.py` | 消耗品周期、日期边界、409 |
 | `tests/test_resumes.py` | 简历 CRUD、默认切换、复制、分享过期/撤销、公开形状 |
-| `tests/test_analytics_ledger.py` | 账本与全量参考实现逐字段相等 |
+| `tests/test_analytics_ledger.py` | 日行账本与全量参考实现逐字段相等（含重算幂等、缺行自愈） |
 | `tests/test_responses.py` | 统一 envelope、500 日志、request id |
 | `tests/test_migrations.py` | 迁移命名/编号/非空 |
 | `tests/test_cleanup.py` | 墓碑保留期、cycles 先于 items、失效分享立即删、日更不折账本 |

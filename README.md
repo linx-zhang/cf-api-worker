@@ -58,7 +58,7 @@ src/
     visitor_paths.py        public-path allow list for anonymous visitors
     resumes.py              resume/share rules shared by HTTP and public reads
     analytics.py            analytics SQL + the reference implementation build_summary
-    analytics_ledger.py     read path: ledger row + tail fold, rebuild, hourly persist
+    analytics_ledger.py     read path: per-day rows + tail rebuild, hourly persist
     analytics_merge.py      pure folding/rendering (no DB, no clock)
   core/
     permissions.py          permission codes and role -> codes mapping
@@ -79,7 +79,7 @@ src/
     memo_tombstone.py       hard delete of memos soft-deleted 180+ days ago
     consumable_tombstone.py hard delete of consumable items/cycles soft-deleted 90+ days ago
     resume_share_cleanup.py immediate delete of revoked/expired resume share links
-    analytics_ledger.py     hourly fold of the analytics ledger row
+    analytics_ledger.py     hourly fold of the analytics day rows
 migrations/                 numbered SQL migrations applied by wrangler
 docs/
   schema.md                 generated dump of the live D1 shape (`npm run schema`)
@@ -168,7 +168,7 @@ Every event — signed-in or anonymous — stores the network context seen at re
 
 Those header values are percent-encoded on the way in (`encodeURIComponent` in `entry.py`) and unquoted on the way out (`api/routers/activity.py::_geo_header`). Header values travel as byte strings and the ASGI adapter decodes them as latin-1, so a raw UTF-8 name would be stored double-encoded — `Póvoa de Varzim` landed in D1 as `PÃ³voa de Varzim` before this was fixed. `scripts/repair_geo_mojibake.py` repairs such rows in place (`--apply` writes, bare run only lists).
 
-Repairing rows is not enough on its own: the analytics summary never re-reads old events. `cache_entries` holds an incremental ledger (`analytics:ledger:v2`, `timeout=None`) that folds only rows past its cursor, plus `analytics:summary:v1:{days}` derived from it, so a mojibake string written before the fix stays frozen in the cache and keeps rendering even when the event row is clean. The script therefore also repairs the ledger payload (base64-pickle, strings fixed recursively) and deletes the summary keys; a ledger slower than D1's ~100 KB per-statement ceiling (`SQLITE_TOOBIG`) is deleted instead of rewritten and rebuilt from events on the next request. Rule of thumb: any historical data fix has to touch the derived caches too.
+Repairing rows is not enough on its own: the analytics summary never re-reads old events. It is served from `cache_entries` — a per-day dataset (`analytics:day:v3:*` plus `analytics:profiles:v3`; earlier a single 100 KB `analytics:ledger:v2` blob) — so a mojibake string written before the fix stays frozen in the cache and keeps rendering even when the event row is clean. The script therefore also repairs the cached payloads (base64-pickle, strings fixed recursively) and deletes the derived `analytics:summary:v1:{days}` keys; a payload larger than D1's ~100 KB per-statement ceiling (`SQLITE_TOOBIG`) is deleted instead of rewritten, and rebuilt from events on the next request. Rule of thumb: any historical data fix has to touch the derived caches too.
 
 `_with_geo_headers` deletes the `x-cf-*` headers off the incoming request before setting its own. Without that, a visitor whose `cf.region` happens to be empty (Singapore, for one, reports only a city) could send `x-cf-region` themselves and write a forged name into the log — verified before the change, and `region` now comes back `null` instead.
 
@@ -189,21 +189,27 @@ Two numbers need their meaning stated, because both are easy to misread:
 
 Querying the raw table was the original shape: every request scanned the 30-day window twice (once for `days=7`, once for `days=30`), about 20–30k rows per request. The admin page refreshed often enough that the free 5M rows-read/day budget would have run out on its own traffic.
 
-So the read path is now **one ledger row plus a tail**. The ledger lives in `cache_entries` under `analytics:ledger:v2` with `timeout=None`, is written by the hourly cron (`0 * * * *`), and holds:
+So the read path is now **one cache row per display day plus a tail**. All of it lives in `cache_entries`:
 
-- `cursor` — the largest `activity_events.id` already folded in;
-- `daily[day]` — page views and the distinct actor keys for that Beijing display day;
-- `actors[ident].days[day]` — per-identity, per-day views, dwell, first/last seen and the path breakdown, because the page serves both a 7-day and a 30-day window and each has to report its own totals.
+- `analytics:day:v3:<YYYY-MM-DD>` — one Beijing display day: total page views, the full identity list (the series reports *distinct* actors, which cannot be summed), and a per-identity cell with views, dwell, first/last seen and `{path: [views, dwell]}`.
+- `analytics:profiles:v3` — who an identity is (email, ip, country/region/city, colo, asn, organization, timezone, first/last seen), capped to the 60 the page can show. Kept out of the day rows so a 30-day window does not repeat the same city 30 times.
+- `analytics:marker:v3` — `{max_id, days}`: the highest event id already folded, plus the list of days that are supposed to have a row.
 
 A request then:
 
-1. reads the ledger row;
-2. computes `MAX(id)` and folds the rows with `cursor < id <= MAX(id)` in memory (`services/analytics_merge.py`, pure functions — no DB, no clock);
-3. sums only the day buckets inside the requested window and renders.
+1. compares `MAX(id)` with the marker; if nothing is new it stops there (two queries, no writes);
+2. otherwise asks `tail_days_sql` *which display days* the new rows touch, rebuilds only those days, then moves the marker;
+3. reads the days back with one key-range scan (`Cache.get_prefix`), stitches them into the shape `render_summary` expects, and sums only the buckets inside the requested window.
 
-A **warm read writes nothing**, so concurrent readers never race and a refresh burst costs one cache row plus a small tail. The ledger is written only by the hourly cron, and on a cold read (no ledger), a corrupt ledger, or a tail longer than `ANALYTICS_MAX_TAIL_ROWS` (500 rows) the read falls back to `build_summary` — the reference implementation that reads the whole window — and stores the result. `tests/test_analytics_ledger.py` asserts the ledger path and the reference path agree field by field for **both** `days=7` and `days=30`.
+**Why one row per day and not one blob.** The previous single row (`analytics:ledger:v2`) reached **105,920 bytes**: fine against D1's 2 MB row limit, fatal against its **100 KB per-statement** limit. `UPDATE cache_entries SET value = '<103 KB>'` is `SQLITE_TOOBIG`, so the ledger could be read but never written back — the only repair was delete-and-rebuild, which is exactly what bit the geo-mojibake fix. Per-day rows are a few kilobytes each, so every write is a small statement.
 
-`LEDGER_KEY` carries its shape version (`v1` was window-total-only and reported 30-day totals in the 7-day view; `v2` is per-day) — bumping the suffix is the migration, since a shape change lands under a new key and the next read simply rebuilds.
+**Why it is correct without a cursor invariant.** A day row is a pure function of that day's `activity_events`, so recomputing it twice changes nothing. Two readers racing, or a crash between the day writes and the marker write, only cause the same days to be rebuilt — never double counting. That is what replaces "the cursor only moves forward", which cannot hold once one logical write spans several rows.
+
+**Why nothing has to clean it up.** Day rows are written with `DAY_TTL_SECONDS` = window + 5 days, so the existing expired-row purge (`src/tasks/cache_cleanup.py`, `15 18 * * *`) deletes them with no dedicated statement. The marker remembers which days *should* exist, so a row that expired a little early is rebuilt on the next read (`repair_missing_days`) rather than silently disappearing from the chart.
+
+Growth is bounded on three axes: a day keeps at most `MAX_DAY_CELLS` (120) identity cells — the full identity list is kept regardless, so the daily distinct count stays truthful; the profile table is capped at the page's 60 actors; the window is 30 days. Sizes at today's traffic (168 identities / 30 days, 25 on the busiest day): a day row is ~1–4 KB, the profile row ~15 KB.
+
+`KEY` prefixes carry their shape version (`v2` was the single 100 KB blob, `v3` is per-day) — bumping the suffix is the migration, since a shape change lands under new keys and the next read simply rebuilds. `tests/test_analytics_ledger.py` asserts the day-row path and the reference implementation (`build_summary`, which scans the window) agree field by field for **both** `days=7` and `days=30`, plus idempotence (recomputing a day twice does not double it) and repair of a missing day row.
 
 Measured on the live worker (15 consecutive samples, one minute apart):
 
@@ -212,7 +218,7 @@ Measured on the live worker (15 consecutive samples, one minute apart):
 | `days=7` | 651 ms | 345–3144 ms | 25 | 1029 |
 | `days=30` | 944 ms | 299–2690 ms | 44 | 1586 |
 
-All 15 requests succeeded. The spread is Python Worker cold start, not data volume: the same queries, with unchanged data, moved between 0.3 s and 3.1 s. The ledger row itself is about **37 KB** at 45 identities / 11 day buckets. The 60-second summary cache (`analytics:summary:v1:<days>`) still sits in front of the ledger, so a page refresh usually costs neither the tail nor the render.
+All 15 requests succeeded. The spread is Python Worker cold start, not data volume: the same queries, with unchanged data, moved between 0.3 s and 3.1 s. Those numbers predate the per-day split: back then the single ledger row was **37 KB** (later 105 KB at 45 identities / more day buckets), which is what forced the change. The 60-second summary cache (`analytics:summary:v1:<days>`) still sits in front of the day rows, so a page refresh usually costs neither the tail nor the render.
 
 Rows are not kept forever: a Cron Trigger (`15 18 * * *` UTC, configured under `triggers.crons` in `wrangler.jsonc`) calls `scheduled()` in `src/entry.py` (the method name is fixed by the Workers runtime, like `fetch()`), which delegates one line to `run_cron()` in `src/tasks/cron.py`; that runs the activity purge, the cache purge, the memo tombstone hard delete, the consumable tombstone hard delete and the resume-share cleanup. Retention deletes rows whose server receive time (`created_at`) is older than 30 days, in batches of 5000 (`src/tasks/activity_retention.py`) so one statement never has to carry a full sweep, and age is measured on `created_at` rather than the client-supplied `ts`.
 

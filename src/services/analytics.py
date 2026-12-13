@@ -47,11 +47,9 @@ ANALYTICS_MAX_ACTORS = 60
 ANALYTICS_MAX_PATHS_PER_ACTOR = 8
 ANALYTICS_MAX_PATH_ROWS = 400
 
-# How much history the ledger keeps, and how large a tail may grow before a
-# fold is more expensive than a rebuild. 30 days matches the activity retention
-# job: anything older has already been deleted from the source table.
+# How much history the ledger keeps. 30 days matches the activity retention job:
+# anything older has already been deleted from the source table.
 ANALYTICS_WINDOW_DAYS = 30
-ANALYTICS_MAX_TAIL_ROWS = 500
 
 _ACTOR_EXPR = "COALESCE('u:' || CAST(user_id AS TEXT), 'ip:' || ip)"
 _ACTOR_EXPR_E = "COALESCE('u:' || CAST(e.user_id AS TEXT), 'ip:' || e.ip)"
@@ -236,6 +234,71 @@ def new_users_today_sql() -> str:
         "SELECT COUNT(*) AS new_users FROM users WHERE deleted_at IS NULL AND "
         f"date(datetime(created_at, '{mod}')) = date(datetime('now', '{mod}'))"
     )
+
+
+# --- per-day slice statements -----------------------------------------------
+# The ledger stores one row per display day. A slice is therefore a half-open
+# UTC range derived from the display date, not a ``date(datetime(created_at))``
+# predicate: bounds on ``created_at`` keep the ``idx_activity_events_created_id``
+# prefix usable, and the arithmetic lives in Python where it can be tested.
+
+
+def tail_days_sql() -> str:
+    """Display days touched by the rows ``after_id < id <= upto_id``.
+
+    Only these days need rebuilding after a fold, which is what makes the whole
+    layout cheap: the expensive part is per-day, not per-window.
+    """
+    mod = _modifier()
+    return (
+        f"SELECT date(datetime(created_at, '{mod}')) AS day, MAX(id) AS max_id "
+        "FROM activity_events WHERE id > ? AND id <= ? "
+        "GROUP BY day ORDER BY day"
+    )
+
+
+def day_slice_sql() -> dict[str, str]:
+    """The three aggregates for one day; each takes ``(start_utc, end_utc)``.
+
+    Same columns and same ``MAX()`` semantics as the window statements above, so
+    folding the slices back together produces the reference answer — that
+    equivalence is asserted in ``tests/test_analytics_ledger.py``.
+    """
+    mod = _modifier()
+    day = f"date(datetime(created_at, '{mod}'))"
+    span = "created_at >= ? AND created_at < ?"
+    span_e = "e.created_at >= ? AND e.created_at < ?"
+    who = "AND (user_id IS NOT NULL OR ip IS NOT NULL)"
+    who_e = "AND (e.user_id IS NOT NULL OR e.ip IS NOT NULL)"
+    return {
+        "day_rows": (
+            "SELECT "
+            f"{day} AS day, {_ACTOR_EXPR} AS ident, "
+            "SUM(CASE WHEN type = 'page_view' THEN 1 ELSE 0 END) AS page_views, "
+            "SUM(COALESCE(duration_ms, 0)) AS dwell_ms, "
+            "MIN(created_at) AS first_seen, MAX(created_at) AS last_seen "
+            f"FROM activity_events WHERE {span} {who} "
+            "GROUP BY day, ident"
+        ),
+        "actor_rows": (
+            f"SELECT {_ACTOR_EXPR_E} AS ident, "
+            "e.user_id, MAX(u.email) AS user_email, e.ip, "
+            "MAX(e.country) AS country, MAX(e.region) AS region, MAX(e.city) AS city, "
+            "MAX(e.colo) AS colo, MAX(e.asn) AS asn, "
+            "MAX(e.as_organization) AS as_organization, MAX(e.timezone) AS timezone, "
+            "MIN(e.created_at) AS first_seen, MAX(e.created_at) AS last_seen "
+            "FROM activity_events e LEFT JOIN users u ON u.id = e.user_id "
+            f"WHERE {span_e} {who_e} GROUP BY ident"
+        ),
+        "path_rows": (
+            "SELECT "
+            f"{day} AS day, {_ACTOR_EXPR} AS ident, path, "
+            "SUM(CASE WHEN type = 'page_view' THEN 1 ELSE 0 END) AS views, "
+            "SUM(COALESCE(duration_ms, 0)) AS dwell_ms "
+            f"FROM activity_events WHERE {span} {who} "
+            "GROUP BY day, ident, path"
+        ),
+    }
 
 
 async def build_summary(db: Database, days: int) -> dict:

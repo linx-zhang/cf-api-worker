@@ -6,10 +6,12 @@ ASGI 适配层按 latin-1 解码字节串，于是 "Póvoa de Varzim" 落库成
 历史行交给本脚本：取 ``hex()`` 原值 → latin-1 取字节 → 按 UTF-8 重解。
 
 **别漏了派生缓存**：分析页读的不是 ``activity_events``，而是
-``cache_entries`` 里的账本（``analytics:ledger:v2``，永不回源重扫，只增量
-折叠新行）。只修行不改缓存，页面照样显示乱码——这是第一次修完仍然看到
-"Dhangaá¸?hiÌ?Ì?" 的原因。所以 ``--apply`` 会连带把账本里的字符串一起修好，
-并删掉由账本派生的 ``analytics:summary:v1:*``（下次请求重算，成本只是折叠）。
+``cache_entries`` 里的派生数据（早期是单个 100 KB 的账本
+``analytics:ledger:v2``，现在是按天分行的 ``analytics:day:v3:*`` 加一份
+``analytics:profiles:v3``，都永不回源重扫）。只修行不改缓存，页面照样显示
+乱码——这是第一次修完仍然看到 "Dhangaá¸?hiÌ?Ì?" 的原因。所以 ``--apply`` 会
+连带修好缓存里的字符串（按天分行后每行只有几 KB，可以直接 UPDATE），并删掉
+派生的 ``analytics:summary:v1:*``（下次请求重算）。
 
 用法（在仓库根执行，需要已 ``wrangler login``）::
 
@@ -104,15 +106,21 @@ def _fix_payload(node, dropped: list[str]):
     return node, False
 
 
-# D1 把单条 SQL 的文本长度卡在 100 KB 以内（超了是 SQLITE_TOOBIG）。账本一行
-# 已经 100 KB 上下，写回去的 UPDATE 会超限，所以太大的 payload 直接删键重建。
+# D1 把单条 SQL 的文本长度卡在 100 KB 以内（超了是 SQLITE_TOOBIG）。按天分行
+# 之后每行只有几 KB，可以直接写回；超过阈值的（历史 v2 账本）删键重建。
 MAX_STATEMENT_BYTES = 90_000
 
 
 def repair_cache(apply: bool) -> None:
-    """账本与汇总缓存：账本就地修，太大或派生的值直接删掉重算。"""
+    """派生缓存：字符串就地修，太大的行和 summary 直接删掉重算。
+
+    覆盖三代键：``analytics:day:v3:*`` / ``analytics:profiles:v3``（当前，
+    按天分行）、``analytics:ledger:v2``（历史单行账本）、
+    ``analytics:summary:v1:*``（派生结果，删掉即可）。
+    """
     rows = _d1(
-        "SELECT key, value FROM cache_entries WHERE key LIKE '%analytics:ledger:%' "
+        "SELECT key, value FROM cache_entries WHERE key LIKE '%analytics:day:v3:%' "
+        "OR key LIKE '%analytics:profiles:v3' OR key LIKE '%analytics:ledger:%' "
         "OR key LIKE '%analytics:summary:%'"
     )
     statements: list[str] = []
@@ -137,10 +145,10 @@ def repair_cache(apply: bool) -> None:
         statement = f"UPDATE cache_entries SET value = '{encoded}' WHERE key = '{key}'"
         if len(statement.encode("utf-8")) > MAX_STATEMENT_BYTES:
             statements.append(f"DELETE FROM cache_entries WHERE key = '{key}'")
-            print(f"{key}: 账本太大（{len(encoded)} B），删除后由下次请求从事件表重建")
+            print(f"{key}: 太大（{len(encoded)} B），删除后由下次请求从事件表重建")
             continue
         statements.append(statement)
-        print(f"{key}: 账本内字符串已修正（{len(encoded)} B）")
+        print(f"{key}: 缓存内字符串已修正（{len(encoded)} B）")
     if not statements:
         return
     print(f"\n缓存改动 {len(statements)} 条；{'写回' if apply else '只预览'}")

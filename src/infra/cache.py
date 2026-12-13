@@ -14,6 +14,9 @@ D1. Two consequences worth remembering:
    unpickled; never load a payload from an untrusted path into this function.
 2. The payload is opaque to SQL, so nothing can be queried by value. Keys are
    the only handle — keep them cheap and derivable (``"posts:list:v1:20:0"``).
+   Layout keys so a range scan answers the question: ``get_prefix`` returns
+   every live row under one prefix in a single key-range query, which is what
+   lets a per-day dataset live here without a table of its own.
 
 Why a D1 table rather than Workers KV or a Durable Object: KV would be a second
 binding, a second consistency model and a second quota to reason about, for data
@@ -125,6 +128,36 @@ class Cache:
             short = row["key"][len(self._prefix) :]
             try:
                 found[short] = decode_value(row["value"])
+            except (pickle.UnpicklingError, ValueError, EOFError):
+                continue
+        return found
+
+    async def get_prefix(
+        self, prefix: str, default: Any = None, limit: int = 500
+    ) -> dict[str, Any]:
+        """Every live row whose key starts with ``prefix``, key stripped of it.
+
+        ``analytics:day:v3:`` hands back ``{"2026-12-13": <row>}``: the namespace
+        and the prefix are removed, so the caller works in its own vocabulary.
+
+        The scan is a key range (``key >= prefix AND key < prefix + '~'``), which
+        is why a per-day layout needs no new index — ``cache_entries.key`` is the
+        table's primary key, and ``'~'`` (0x7E) sorts above every character used
+        in a key here. ``limit`` keeps one runaway prefix from turning a page
+        read into an unbounded scan.
+        """
+        start = self._key(prefix)
+        rows = await self._db.fetch_all(
+            "SELECT key, value FROM cache_entries "
+            "WHERE key >= ? AND key < ? AND expires_at > datetime('now') "
+            "ORDER BY key LIMIT ?",
+            (start, start + "~", int(limit)),
+        )
+        found: dict[str, Any] = {}
+        offset = len(self._prefix) + len(prefix)
+        for row in rows:
+            try:
+                found[row["key"][offset:]] = decode_value(row["value"])
             except (pickle.UnpicklingError, ValueError, EOFError):
                 continue
         return found
