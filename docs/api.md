@@ -132,10 +132,10 @@ Base URL：`https://linx-api-78i.pages.dev`（生产）。CORS `allow_origins=["
 简历软删、链接过期或撤销都返回 404。`/api/resumes/current` 没有默认简历时同样 404，
 前端 `/profile` 据此回退到内置模板。
 
-**ActivityOut**：`{id, user_id?, user_email?, type, path, ts, duration_ms?, ip?, country?, created_at}`；
-匿名行的 `user_id` / `user_email` 为 `null`。
+**ActivityOut**：`{id, user_id?, user_email?, type, path, ts, duration_ms?, ip?, country?, region?, city?, colo?, asn?, as_organization?, timezone?, created_at}`；
+匿名行的 `user_id` / `user_email` 为 `null`。`asn` 是整数；其余网络字段都是写入时的快照，老行为 `null`。
 
-**AnalyticsSummaryOut**：`{days, timezone_offset_hours, today:{new_users, active_users, anonymous_visitors, page_views}, series:[{date, page_views, actors}], actors:[{key, user_id?, user_email?, ip?, country?, region?, city?, page_views, dwell_ms, last_seen, first_seen, paths:[{path, views, dwell_ms}]}], has_next}`
+**AnalyticsSummaryOut**：`{days, timezone_offset_hours, today:{new_users, active_users, anonymous_visitors, page_views}, series:[{date, page_views, actors}], actors:[{key, user_id?, user_email?, ip?, country?, region?, city?, colo?, asn?, as_organization?, timezone?, page_views, dwell_ms, last_seen, first_seen, paths:[{path, views, dwell_ms}]}], has_next}`
 
 ## 权限码矩阵
 

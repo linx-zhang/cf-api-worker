@@ -368,7 +368,8 @@ async def list_activity(
     # from the log would hide exactly the traffic this page exists to show.
     rows = await db.fetch_all(
         "SELECT e.id, e.user_id, u.email AS user_email, e.type, e.path, e.ts, "
-        "e.duration_ms, e.ip, e.country, e.created_at FROM activity_events e "
+        "e.duration_ms, e.ip, e.country, e.region, e.city, e.colo, e.asn, "
+        "e.as_organization, e.timezone, e.created_at FROM activity_events e "
         f"LEFT JOIN users u ON u.id = e.user_id{where} "
         "ORDER BY e.created_at DESC, e.id DESC LIMIT ? OFFSET ?",
         [*params, limit + 1, offset],

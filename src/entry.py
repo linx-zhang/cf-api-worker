@@ -20,6 +20,9 @@ _GEO_HEADERS = (
     ("x-cf-region", "region"),
     ("x-cf-city", "city"),
     ("x-cf-colo", "colo"),
+    ("x-cf-asn", "asn"),
+    ("x-cf-as-organization", "asOrganization"),
+    ("x-cf-timezone", "timezone"),
 )
 
 
@@ -27,12 +30,12 @@ def _with_geo_headers(request):
     """The same request with ``request.cf`` geo values added as headers.
 
     ``workers.asgi`` builds the ASGI scope from method/path/headers only, so
-    ``request.cf`` is invisible inside FastAPI. Cloning the Request with four
+    ``request.cf`` is invisible inside FastAPI. Cloning the Request with a few
     extra headers is the narrowest bridge that keeps the app framework-agnostic.
 
     Anything unexpected here must not break the site: the original request is
     passed through, and the API still reads country from ``cf-ipcountry`` —
-    city and region are then simply absent.
+    city, region, colo, asn and timezone are then simply absent.
     """
     try:
         cf = request.cf

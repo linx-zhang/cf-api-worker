@@ -23,6 +23,8 @@ Ledger shape::
             "ip:1.2.3.4": {
                 "user_id": None, "user_email": None, "ip": "1.2.3.4",
                 "country": "SG", "region": "Central", "city": "Singapore",
+                "colo": "SIN", "asn": 4657, "as_organization": "StarHub",
+                "timezone": "Asia/Singapore",
                 "first_seen": "2026-11-14 01:00:00",
                 "last_seen": "2026-11-19 02:00:00",
                 "days": {
@@ -58,7 +60,8 @@ Tail shape (rows already ``GROUP BY``-ed by SQL)::
         "day_rows":   [{"day", "ident", "page_views", "dwell_ms",
                         "first_seen", "last_seen"}],
         "actor_rows": [{"ident", "user_id", "user_email", "ip", "country",
-                        "region", "city", "first_seen", "last_seen"}],
+                        "region", "city", "colo", "asn", "as_organization",
+                        "timezone", "first_seen", "last_seen"}],
         "path_rows":  [{"day", "ident", "path", "views", "dwell_ms"}],
     }
 """
@@ -184,6 +187,12 @@ def merge_tail(
         target["country"] = _later(target.get("country"), row.get("country"))
         target["region"] = _later(target.get("region"), row.get("region"))
         target["city"] = _later(target.get("city"), row.get("city"))
+        target["colo"] = _later(target.get("colo"), row.get("colo"))
+        target["asn"] = _later(target.get("asn"), row.get("asn"))
+        target["as_organization"] = _later(
+            target.get("as_organization"), row.get("as_organization")
+        )
+        target["timezone"] = _later(target.get("timezone"), row.get("timezone"))
         target["first_seen"] = _earlier(target.get("first_seen"), row.get("first_seen"))
         target["last_seen"] = _later(target.get("last_seen"), row.get("last_seen"))
 
@@ -222,6 +231,10 @@ def _new_actor() -> dict:
         "country": None,
         "region": None,
         "city": None,
+        "colo": None,
+        "asn": None,
+        "as_organization": None,
+        "timezone": None,
         "first_seen": None,
         "last_seen": None,
         "days": {},
@@ -375,6 +388,10 @@ def render_summary(
                 "country": actor.get("country"),
                 "region": actor.get("region"),
                 "city": actor.get("city"),
+                "colo": actor.get("colo"),
+                "asn": actor.get("asn"),
+                "as_organization": actor.get("as_organization"),
+                "timezone": actor.get("timezone"),
                 "page_views": sum(_int(bucket.get("page_views")) for bucket in buckets),
                 "dwell_ms": sum(_int(bucket.get("dwell_ms")) for bucket in buckets),
                 "first_seen": _first_seen(buckets),

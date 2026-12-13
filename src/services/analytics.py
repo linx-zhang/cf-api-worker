@@ -116,6 +116,8 @@ def _actors_sql(days: int) -> str:
         f"SELECT {_ACTOR_EXPR_E} AS ident, "
         "e.user_id, MAX(u.email) AS user_email, e.ip, "
         "MAX(e.country) AS country, MAX(e.region) AS region, MAX(e.city) AS city, "
+        "MAX(e.colo) AS colo, MAX(e.asn) AS asn, "
+        "MAX(e.as_organization) AS as_organization, MAX(e.timezone) AS timezone, "
         "SUM(CASE WHEN e.type = 'page_view' THEN 1 ELSE 0 END) AS page_views, "
         "SUM(COALESCE(e.duration_ms, 0)) AS dwell_ms, "
         "MIN(e.created_at) AS first_seen, MAX(e.created_at) AS last_seen "
@@ -195,6 +197,8 @@ def actor_rows_sql(days: int, *, tail: bool) -> str:
         f"SELECT {_ACTOR_EXPR_E} AS ident, "
         "e.user_id, MAX(u.email) AS user_email, e.ip, "
         "MAX(e.country) AS country, MAX(e.region) AS region, MAX(e.city) AS city, "
+        "MAX(e.colo) AS colo, MAX(e.asn) AS asn, "
+        "MAX(e.as_organization) AS as_organization, MAX(e.timezone) AS timezone, "
         "MIN(e.created_at) AS first_seen, MAX(e.created_at) AS last_seen "
         "FROM activity_events e LEFT JOIN users u ON u.id = e.user_id "
         f"WHERE e.created_at >= {_window_since(days)} "
@@ -285,6 +289,10 @@ async def build_summary(db: Database, days: int) -> dict:
                 "country": row["country"],
                 "region": row["region"],
                 "city": row["city"],
+                "colo": row["colo"],
+                "asn": row["asn"],
+                "as_organization": row["as_organization"],
+                "timezone": row["timezone"],
                 "page_views": int(row["page_views"] or 0),
                 "dwell_ms": int(row["dwell_ms"] or 0),
                 "first_seen": row["first_seen"],

@@ -42,7 +42,8 @@ router = APIRouter()
 # D1 caps bound parameters per statement, so rows are inserted in chunks.
 _INSERT_CHUNK = 10  # 9 bound values per row
 _INSERT_COLUMNS = (
-    "user_id, type, path, ts, duration_ms, ip, country, region, city, created_at"
+    "user_id, type, path, ts, duration_ms, ip, country, region, city, "
+    "colo, asn, as_organization, timezone, created_at"
 )
 
 # Minimum gap between two accepted batches of the same user. The check reads the
@@ -74,24 +75,29 @@ def _geo_header(request: Request, name: str) -> str | None:
     return unquote(raw).strip() or None
 
 
-def _network_context(request: Request) -> dict[str, str | None]:
-    """ip + geo as seen by Cloudflare for this request.
+def _network_context(request: Request) -> dict[str, object]:
+    """ip + geo + network as seen by Cloudflare for this request.
 
     ``x-cf-*`` headers are injected by ``entry.py`` from ``request.cf``
-    (city/region are not available as plain headers) and are percent-encoded
-    there; see :func:`_geo_header`. ``cf-ipcountry`` is Cloudflare's own header
-    and stays as the fallback for country.
+    (city/region/colo/asn/timezone are not available as plain headers) and are
+    percent-encoded there; see :func:`_geo_header`. ``cf-ipcountry`` is
+    Cloudflare's own header and stays as the fallback for country.
     """
     country = (
         (_geo_header(request, "x-cf-country") or request.headers.get("cf-ipcountry") or "")
         .strip()
         .upper()
     )
+    asn = _geo_header(request, "x-cf-asn")
     return {
         "ip": client_ip(request),
         "country": None if country in _UNKNOWN_COUNTRIES else country[:2],
         "region": _geo_header(request, "x-cf-region"),
         "city": _geo_header(request, "x-cf-city"),
+        "colo": (_geo_header(request, "x-cf-colo") or "").upper()[:3] or None,
+        "asn": asn if asn and asn.isdigit() else None,
+        "as_organization": _geo_header(request, "x-cf-as-organization"),
+        "timezone": _geo_header(request, "x-cf-timezone"),
     }
 
 
@@ -131,7 +137,7 @@ async def _insert_events(db: Database, rows: list[tuple]) -> None:
     for start in range(0, len(rows), _INSERT_CHUNK):
         chunk = rows[start : start + _INSERT_CHUNK]
         values = ", ".join(
-            "(?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))" for _ in chunk
+            "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))" for _ in chunk
         )
         params = [value for row in chunk for value in row]
         await db.execute(
@@ -152,6 +158,10 @@ def _event_rows(payload, user_id: int | None, context: dict) -> list[tuple]:
             context["country"],
             context["region"],
             context["city"],
+            context["colo"],
+            context["asn"],
+            context["as_organization"],
+            context["timezone"],
         )
         for event in payload.events
     ]

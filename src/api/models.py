@@ -275,6 +275,13 @@ class ActivityOut(BaseModel):
     duration_ms: int | None = None
     ip: str | None = None
     country: str | None = None
+    region: str | None = None
+    city: str | None = None
+    # 网络上下文：边缘节点、运营商、访客时区。都是写入时固化的快照。
+    colo: str | None = None
+    asn: int | None = None
+    as_organization: str | None = None
+    timezone: str | None = None
     created_at: str
 
 
@@ -307,6 +314,11 @@ class AnalyticsActorOut(BaseModel):
     country: str | None = None
     region: str | None = None
     city: str | None = None
+    # 同一身份的多次访问可能落在不同机房/运营商，聚合取 MAX，只作为「最近一次」的近似。
+    colo: str | None = None
+    asn: int | None = None
+    as_organization: str | None = None
+    timezone: str | None = None
     page_views: int
     dwell_ms: int
     last_seen: str

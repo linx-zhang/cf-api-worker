@@ -51,7 +51,34 @@ def test_plain_ascii_is_unchanged():
         "country": "SG",
         "region": "Central",
         "city": "Singapore",
+        "colo": None,
+        "asn": None,
+        "as_organization": None,
+        "timezone": None,
     }
+
+
+def test_network_fields_are_read_from_their_headers():
+    context = _network_context(
+        _request(
+            {
+                "cf-connecting-ip": "9.9.9.9",
+                "x-cf-colo": "hkg",
+                "x-cf-asn": "4134",
+                "x-cf-as-organization": quote("China Telecom Backbone", safe=""),
+                "x-cf-timezone": quote("Asia/Shanghai", safe=""),
+            }
+        )
+    )
+    assert context["colo"] == "HKG"
+    assert context["asn"] == "4134"
+    assert context["as_organization"] == "China Telecom Backbone"
+    assert context["timezone"] == "Asia/Shanghai"
+
+
+def test_non_numeric_asn_is_dropped():
+    context = _network_context(_request({"x-cf-asn": "none"}))
+    assert context["asn"] is None
 
 
 def test_missing_headers_become_none():
