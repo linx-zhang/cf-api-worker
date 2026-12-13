@@ -161,10 +161,10 @@ def test_day_rows_are_one_per_day_and_expire_with_the_window(api):
     db = db_of(api)
     cache = FakeCache()
     seed_mixed_activity(api, user_id)
-    run(load_summary(db, 7, cache=cache))
+    run(refresh_ledger(db, cache=cache))  # 日行只由 cron 物化
 
     keys = day_keys(cache)
-    assert keys, "冷启动应该写出至少一行日数据"
+    assert keys, "第一轮折叠应该写出至少一行日数据"
     # 一天一行，且每行都以日期结尾
     assert all(key.rsplit(":", 1)[1].count("-") == 2 for key in keys)
     # 过期时间 = 窗口 + 5 天：清理交给已有的「删过期缓存」任务，不再写专用 SQL
@@ -172,16 +172,58 @@ def test_day_rows_are_one_per_day_and_expire_with_the_window(api):
     assert DAY_TTL_SECONDS > ANALYTICS_WINDOW_DAYS * 24 * 3600
 
 
+def test_read_never_writes_a_day_row(api):
+    """读路径只折内存：查一次不物化任何日行、也不推进 marker。"""
+    user_id = api.seed_user("a@b.c", role="admin")
+    db = db_of(api)
+    cache = FakeCache()
+    seed_mixed_activity(api, user_id)
+
+    run(load_summary(db, 7, cache=cache))
+    assert day_keys(cache) == []
+    assert MARKER_KEY not in cache.store
+
+    # cron 物化之后，新事件也只进内存：日行和 marker 都不动
+    run(refresh_ledger(db, cache=cache))
+    before_days = {key: dict(value) for key, value in cache.store.items()
+                   if key.startswith(DAY_KEY_PREFIX)}
+    before_marker = dict(cache.store[MARKER_KEY])
+    add_event(api, ip="3.3.3.3", path="/wiki", minutes_ago=2)
+
+    summary = run(load_summary(db, 7, cache=cache))
+    assert summary == run(build_summary(db, 7))
+    assert cache.store[MARKER_KEY] == before_marker
+    for key, row in before_days.items():
+        assert cache.store[key] == row
+
+
 def test_tail_fold_matches_reference(api):
     user_id = api.seed_user("a@b.c", role="admin")
     db = db_of(api)
     cache = FakeCache()
     seed_mixed_activity(api, user_id)
-    run(load_summary(db, 7, cache=cache))
-    # 冷启动之后新来三条：一次读取就应该把它们算进当天
+    run(refresh_ledger(db, cache=cache))
+    # 物化之后新来三条：一次读取就应该把它们算进当天
     add_event(api, user_id=user_id, path="/tools", minutes_ago=10)
     add_event(api, ip="1.2.3.4", path="/tools", minutes_ago=8)
     add_event(api, ip="9.9.9.9", path="/", minutes_ago=6)
+
+    summary = run(load_summary(db, 7, cache=cache))
+    assert summary == run(build_summary(db, 7))
+
+
+def test_row_ahead_of_the_marker_is_not_counted_twice(api):
+    """cron 写完日行、没写 markar 就中断：那天不能把尾巴再折一遍。"""
+    user_id = api.seed_user("a@b.c", role="admin")
+    db = db_of(api)
+    cache = FakeCache()
+    seed_mixed_activity(api, user_id)
+    run(refresh_ledger(db, cache=cache))
+    stale_marker = dict(cache.store[MARKER_KEY])
+
+    add_event(api, ip="6.6.6.6", path="/blog", minutes_ago=3)
+    run(refresh_ledger(db, cache=cache))  # 日行前进到新 max_id
+    cache.store[MARKER_KEY] = stale_marker  # 模拟 marker 落盘失败
 
     summary = run(load_summary(db, 7, cache=cache))
     assert summary == run(build_summary(db, 7))
@@ -200,14 +242,15 @@ def test_persisted_days_then_tail_matches_reference(api):
 
 
 def test_recomputing_a_day_is_idempotent(api):
-    """重复重算同一天不能翻倍：这是替代「cursor 只前进一次」的那条保证。"""
+    """重复重算同一天不能翻倍：cron 每小时都会重算被触及的天。"""
     user_id = api.seed_user("a@b.c", role="admin")
     db = db_of(api)
     cache = FakeCache()
     seed_mixed_activity(api, user_id)
+    run(refresh_ledger(db, cache=cache))
     first = run(load_summary(db, 7, cache=cache))
-    # 把 marker 抹掉，强制下一次读把同一天再算一遍
-    del cache.store[MARKER_KEY]
+    # 再折一次（同样的行、同样的那天），数字不能变
+    run(refresh_ledger(db, cache=cache))
     second = run(load_summary(db, 7, cache=cache))
     assert second == first
     assert second == run(build_summary(db, 7))
@@ -218,7 +261,7 @@ def test_marker_advances_only_on_write(api):
     db = db_of(api)
     cache = FakeCache()
     seed_mixed_activity(api, user_id)
-    run(load_summary(db, 7, cache=cache))
+    run(refresh_ledger(db, cache=cache))
     assert cache.store[MARKER_KEY]["max_id"] == max_id(api)
 
     # 没有新事件：再读一次不该动 marker，也不该重写日行
@@ -232,7 +275,7 @@ def test_burst_across_days_still_matches_reference(api):
     db = db_of(api)
     cache = FakeCache()
     seed_mixed_activity(api, user_id)
-    run(load_summary(db, 7, cache=cache))
+    run(refresh_ledger(db, cache=cache))
     # 500 多行、跨三天：明细被 cap 时折线和总数仍要正确
     for index in range(520):
         add_event(
@@ -244,9 +287,11 @@ def test_burst_across_days_still_matches_reference(api):
 
     summary = run(load_summary(db, 30, cache=cache))
     assert summary == run(build_summary(db, 30))
+
+    # 下一次 cron 才把这些行写进日行；marker 记着"哪些天应该有行"
+    run(refresh_ledger(db, cache=cache))
     marker = cache.store[MARKER_KEY]
     assert marker["max_id"] == max_id(api)
-    # marker 记着"哪些天应该有行"，删掉的行才能在读路径上被修回来
     assert sorted(marker["days"]) == [
         key[len(DAY_KEY_PREFIX):] for key in day_keys(cache)
     ]
@@ -257,7 +302,7 @@ def test_missing_day_row_is_rebuilt_on_read(api):
     db = db_of(api)
     cache = FakeCache()
     seed_mixed_activity(api, user_id)
-    run(load_summary(db, 7, cache=cache))
+    run(refresh_ledger(db, cache=cache))
     gone = day_keys(cache)[-1]
     del cache.store[gone]
 
@@ -291,7 +336,7 @@ def test_profiles_row_is_capped_and_kept_out_of_day_rows(api):
     for index in range(5):
         add_event(api, ip=f"1.1.1.{index}", path="/wiki", minutes_ago=5 + index)
 
-    run(load_summary(db, 7, cache=cache))
+    run(refresh_ledger(db, cache=cache))
     profiles = cache.store[PROFILES_KEY]
     assert set(profiles) == {f"ip:1.1.1.{index}" for index in range(5)}
     # 档案不重复进日行（否则 30 天窗口会存 30 份城市/国家）
@@ -335,6 +380,7 @@ def test_window_boundary_drops_old_days_from_the_series(api):
     assert summary == run(build_summary(db, 30))
     assert len(summary["series"]) == 1
     # 窗口外的天不写日行：它反正也快被 retention 删掉了
+    run(refresh_ledger(db, cache=cache))
     assert day_keys(cache) == [day_key(beijing_today())]
 
 

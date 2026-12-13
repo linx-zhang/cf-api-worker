@@ -189,27 +189,35 @@ Two numbers need their meaning stated, because both are easy to misread:
 
 Querying the raw table was the original shape: every request scanned the 30-day window twice (once for `days=7`, once for `days=30`), about 20–30k rows per request. The admin page refreshed often enough that the free 5M rows-read/day budget would have run out on its own traffic.
 
-So the read path is now **one cache row per display day plus a tail**. All of it lives in `cache_entries`:
+So the read path is now **one cache row per display day plus a tail**, and only the hourly cron writes those rows. All of it lives in `cache_entries`:
 
-- `analytics:day:v3:<YYYY-MM-DD>` — one Beijing display day: total page views, the full identity list (the series reports *distinct* actors, which cannot be summed), and a per-identity cell with views, dwell, first/last seen and `{path: [views, dwell]}`.
+- `analytics:day:v3:<YYYY-MM-DD>` — one Beijing display day: total page views, the full identity list (the series reports *distinct* actors, which cannot be summed), and a per-identity cell with views, dwell, first/last seen and `{path: [views, dwell]}`. Each row also carries `through`: the event id it is complete up to.
 - `analytics:profiles:v3` — who an identity is (email, ip, country/region/city, colo, asn, organization, timezone, first/last seen), capped to the 60 the page can show. Kept out of the day rows so a 30-day window does not repeat the same city 30 times.
-- `analytics:marker:v3` — `{max_id, days}`: the highest event id already folded, plus the list of days that are supposed to have a row.
+- `analytics:marker:v3` — `{max_id, days}`: the highest event id the day rows are guaranteed to cover, plus the list of days that are supposed to have a row.
 
-A request then:
+**A request only folds, it never aggregates a day**:
 
-1. compares `MAX(id)` with the marker; if nothing is new it stops there (two queries, no writes);
-2. otherwise asks `tail_days_sql` *which display days* the new rows touch, rebuilds only those days, then moves the marker;
-3. reads the days back with one key-range scan (`Cache.get_prefix`), stitches them into the shape `render_summary` expects, and sums only the buckets inside the requested window.
+1. one key-range scan (`Cache.get_prefix`) reads the day rows;
+2. `MAX(id)` vs the marker says whether anything arrived since the last fold;
+3. if it did, three tail aggregates over `cursor < id <= MAX(id)` (`tail_statements`) are merged into the in-memory copy — at most an hour of traffic, since the cron runs hourly;
+4. `render_summary` sums only the buckets inside the requested window.
+
+So a page view costs ~31 small rows plus the events of the last hour, and writes nothing. The hourly cron (`advance`) is the only writer: it rebuilds the days the new rows touch and then moves the marker.
 
 **Why one row per day and not one blob.** The previous single row (`analytics:ledger:v2`) reached **105,920 bytes**: fine against D1's 2 MB row limit, fatal against its **100 KB per-statement** limit. `UPDATE cache_entries SET value = '<103 KB>'` is `SQLITE_TOOBIG`, so the ledger could be read but never written back — the only repair was delete-and-rebuild, which is exactly what bit the geo-mojibake fix. Per-day rows are a few kilobytes each, so every write is a small statement.
 
-**Why it is correct without a cursor invariant.** A day row is a pure function of that day's `activity_events`, so recomputing it twice changes nothing. Two readers racing, or a crash between the day writes and the marker write, only cause the same days to be rebuilt — never double counting. That is what replaces "the cursor only moves forward", which cannot hold once one logical write spans several rows.
+**Why the fold is safe.** Two rules, both cheap:
 
-**Why nothing has to clean it up.** Day rows are written with `DAY_TTL_SECONDS` = window + 5 days, so the existing expired-row purge (`src/tasks/cache_cleanup.py`, `15 18 * * *`) deletes them with no dedicated statement. The marker remembers which days *should* exist, so a row that expired a little early is rebuilt on the next read (`repair_missing_days`) rather than silently disappearing from the chart.
+- A day row is built **capped at the marker** (`day_slice_sql(cap_id=True)`, `AND id <= ?`), and the marker is written *after* the rows. So the marker never promises coverage the rows do not have, and the tail can never overlap a row.
+- A row whose `through` is *ahead* of the marker means the cron was interrupted between the row writes and the marker write. That day is rebuilt in memory from source and removed from the tail before folding (`_ledger_for_read`), instead of being folded onto numbers that already contain it.
 
-Growth is bounded on three axes: a day keeps at most `MAX_DAY_CELLS` (120) identity cells — the full identity list is kept regardless, so the daily distinct count stays truthful; the profile table is capped at the page's 60 actors; the window is 30 days. Sizes at today's traffic (168 identities / 30 days, 25 on the busiest day): a day row is ~1–4 KB, the profile row ~15 KB.
+Together they replace "the cursor only moves forward", which cannot hold once one logical write spans several rows.
 
-`KEY` prefixes carry their shape version (`v2` was the single 100 KB blob, `v3` is per-day) — bumping the suffix is the migration, since a shape change lands under new keys and the next read simply rebuilds. `tests/test_analytics_ledger.py` asserts the day-row path and the reference implementation (`build_summary`, which scans the window) agree field by field for **both** `days=7` and `days=30`, plus idempotence (recomputing a day twice does not double it) and repair of a missing day row.
+**Why nothing has to clean it up.** Day rows are written with `DAY_TTL_SECONDS` = window + 5 days, so the existing expired-row purge (`src/tasks/cache_cleanup.py`, `15 18 * * *`) deletes them with no dedicated statement. The marker remembers which days *should* exist, so a row that expired a little early is rebuilt on the next read (`repair_missing_days`) rather than silently disappearing from the chart — that repair is the one write a read may perform, and it too is capped at the marker.
+
+Growth is bounded on three axes: a day keeps at most `MAX_DAY_CELLS` (120) identity cells — the full identity list is kept regardless, so the daily distinct count stays truthful; the profile table is capped at the page's 60 actors; the window is 30 days. Sizes at today's traffic (168 identities / 30 days, 25 on the busiest day): a day row is ~0.5–8 KB, the profile row ~15 KB.
+
+`KEY` prefixes carry their shape version (`v2` was the single 100 KB blob, `v3` is per-day) — bumping the suffix is the migration, since a shape change lands under new keys and the next read simply rebuilds. `tests/test_analytics_ledger.py` asserts the day-row path and the reference implementation (`build_summary`, which scans the window) agree field by field for **both** `days=7` and `days=30`, that a read never writes a day row or moves the marker, that a row ahead of the marker is not counted twice, and that a missing day row is repaired.
 
 Measured on the live worker (15 consecutive samples, one minute apart):
 

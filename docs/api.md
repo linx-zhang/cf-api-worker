@@ -197,7 +197,7 @@ Base URL：`https://linx-api-78i.pages.dev`（生产）。CORS `allow_origins=["
 | `GET /resumes/shared/{code}` | 每分钟每 IP 30 次、每 code 60 次（固定一分钟窗口） | 429 `rate_limited` + `Retry-After` |
 | `POST /auth/register` | 每 IP 1 小时 5 次（固定窗口，`Cache.record_hit`，在读邀请码与算密码哈希之前） | 429 `rate_limited` + `Retry-After` |
 | `POST /auth/login` | 15 分钟固定窗口，每 IP 10 次、每账号 5 次（含成功登录，计数在查库前） | 429 `rate_limited` + `Retry-After` |
-| `GET /admin/analytics/summary` | 结果缓存 60 秒（key `analytics:summary:v1:<days>`）；未命中时先按 `MAX(id)` 与 marker 判断增量，只重算被新事件触及的那几天（`analytics:day:v3:<日期>`），再从日行拼装渲染；日行按「窗口 + 5 天」过期，靠已有的过期缓存清理回收 | 不报错，读到旧值 |
+| `GET /admin/analytics/summary` | 结果缓存 60 秒（key `analytics:summary:v1:<days>`）；未命中时读日行（`analytics:day:v3:<日期>`，由小时 cron 物化），只把 marker 之后的新事件（`id > marker AND id <= MAX(id)`）折进内存，不重算任何一天、不写库；日行按「窗口 + 5 天」过期，靠已有的过期缓存清理回收 | 不报错，读到旧值 |
 
 ## 密码策略
 

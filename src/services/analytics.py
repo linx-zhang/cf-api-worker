@@ -257,8 +257,13 @@ def tail_days_sql() -> str:
     )
 
 
-def day_slice_sql() -> dict[str, str]:
+def day_slice_sql(*, cap_id: bool = False) -> dict[str, str]:
     """The three aggregates for one day; each takes ``(start_utc, end_utc)``.
+
+    ``cap_id=True`` adds ``AND id <= ?`` as a third bind. Callers use it so the
+    row they write matches the marker they are about to write: without the cap,
+    a row inserted between the ``MAX(id)`` read and this aggregation would land
+    in the day row *and* in the tail, and be counted twice.
 
     Same columns and same ``MAX()`` semantics as the window statements above, so
     folding the slices back together produces the reference answer — that
@@ -268,6 +273,8 @@ def day_slice_sql() -> dict[str, str]:
     day = f"date(datetime(created_at, '{mod}'))"
     span = "created_at >= ? AND created_at < ?"
     span_e = "e.created_at >= ? AND e.created_at < ?"
+    cap = "AND id <= ? " if cap_id else ""
+    cap_e = "AND e.id <= ? " if cap_id else ""
     who = "AND (user_id IS NOT NULL OR ip IS NOT NULL)"
     who_e = "AND (e.user_id IS NOT NULL OR e.ip IS NOT NULL)"
     return {
@@ -277,7 +284,7 @@ def day_slice_sql() -> dict[str, str]:
             "SUM(CASE WHEN type = 'page_view' THEN 1 ELSE 0 END) AS page_views, "
             "SUM(COALESCE(duration_ms, 0)) AS dwell_ms, "
             "MIN(created_at) AS first_seen, MAX(created_at) AS last_seen "
-            f"FROM activity_events WHERE {span} {who} "
+            f"FROM activity_events WHERE {span} {cap}{who} "
             "GROUP BY day, ident"
         ),
         "actor_rows": (
@@ -288,16 +295,30 @@ def day_slice_sql() -> dict[str, str]:
             "MAX(e.as_organization) AS as_organization, MAX(e.timezone) AS timezone, "
             "MIN(e.created_at) AS first_seen, MAX(e.created_at) AS last_seen "
             "FROM activity_events e LEFT JOIN users u ON u.id = e.user_id "
-            f"WHERE {span_e} {who_e} GROUP BY ident"
+            f"WHERE {span_e} {cap_e}{who_e} GROUP BY ident"
         ),
         "path_rows": (
             "SELECT "
             f"{day} AS day, {_ACTOR_EXPR} AS ident, path, "
             "SUM(CASE WHEN type = 'page_view' THEN 1 ELSE 0 END) AS views, "
             "SUM(COALESCE(duration_ms, 0)) AS dwell_ms "
-            f"FROM activity_events WHERE {span} {who} "
+            f"FROM activity_events WHERE {span} {cap}{who} "
             "GROUP BY day, ident, path"
         ),
+    }
+
+
+def tail_statements(days: int) -> dict[str, str]:
+    """The three tail aggregates over ``id > ? AND id <= ?``.
+
+    This is what the request path folds in memory: the day rows the hourly cron
+    materialised already hold everything up to the marker, so a read only has to
+    aggregate the handful of rows that arrived since.
+    """
+    return {
+        "day_rows": day_rows_sql(days, tail=True),
+        "actor_rows": actor_rows_sql(days, tail=True),
+        "path_rows": path_rows_sql(days, tail=True),
     }
 
 
