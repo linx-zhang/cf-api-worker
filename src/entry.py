@@ -47,6 +47,10 @@ def _with_geo_headers(request):
         import js
 
         headers = js.Headers.new(request.js_object.headers)
+        # 先删掉客户端自带的同名头：``cf.region`` 为空时（比如新加坡只有城市）
+        # 不删就等于让访客自报地区，日志里会出现假的"深圳市"。
+        for header, _field in _GEO_HEADERS:
+            headers.delete(header)
         for header, field in _GEO_HEADERS:
             value = getattr(cf, field, None)
             if value:

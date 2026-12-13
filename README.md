@@ -168,6 +168,10 @@ Every event — signed-in or anonymous — stores the network context seen at re
 
 Those header values are percent-encoded on the way in (`encodeURIComponent` in `entry.py`) and unquoted on the way out (`api/routers/activity.py::_geo_header`). Header values travel as byte strings and the ASGI adapter decodes them as latin-1, so a raw UTF-8 name would be stored double-encoded — `Póvoa de Varzim` landed in D1 as `PÃ³voa de Varzim` before this was fixed. `scripts/repair_geo_mojibake.py` repairs such rows in place (`--apply` writes, bare run only lists).
 
+Repairing rows is not enough on its own: the analytics summary never re-reads old events. `cache_entries` holds an incremental ledger (`analytics:ledger:v2`, `timeout=None`) that folds only rows past its cursor, plus `analytics:summary:v1:{days}` derived from it, so a mojibake string written before the fix stays frozen in the cache and keeps rendering even when the event row is clean. The script therefore also repairs the ledger payload (base64-pickle, strings fixed recursively) and deletes the summary keys; a ledger slower than D1's ~100 KB per-statement ceiling (`SQLITE_TOOBIG`) is deleted instead of rewritten and rebuilt from events on the next request. Rule of thumb: any historical data fix has to touch the derived caches too.
+
+`_with_geo_headers` deletes the `x-cf-*` headers off the incoming request before setting its own. Without that, a visitor whose `cf.region` happens to be empty (Singapore, for one, reports only a city) could send `x-cf-region` themselves and write a forged name into the log — verified before the change, and `region` now comes back `null` instead.
+
 `activity_events.user_id` is therefore nullable. SQLite cannot drop `NOT NULL`, so `0012` rebuilds the table (create → copy → drop → rename → recreate three indexes); historical rows keep `NULL` geo because that data never existed and inventing it would be worse than a gap.
 
 ### Activity analytics: `GET /admin/analytics/summary`
