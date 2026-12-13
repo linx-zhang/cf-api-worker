@@ -77,8 +77,8 @@ async def _run_cron(env, cron: str = "cron") -> dict[str, int]:
     if (cron or "").strip() == HOURLY_LEDGER_CRON:
         ledger = await persist_analytics_ledger(db)
         print(
-            f"analytics ledger ({cron}): folded {ledger['folded']} rows, "
-            f"cursor {ledger['cursor']}, {ledger['days']} days, "
+            f"analytics ledger ({cron}): folded {ledger['folded']} day(s), "
+            f"cursor {ledger['cursor']}, {ledger['days']} days stored, "
             f"{ledger['actors']} actors"
             + (" (rebuilt)" if ledger["rebuilt"] else "")
         )
