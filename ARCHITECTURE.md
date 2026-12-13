@@ -23,7 +23,7 @@ src/api/routers/*  ──►  src/services/*  ──►  src/infra/*  ──► 
 src/tasks/cron.py  ──►  src/tasks/*  ──►  services / infra
 ```
 
-- `src/entry.py` 只做运行时胶水：把 Worker 的 fetch 转成 ASGI，把 `request.cf` 里的 geo 字段补成请求头，把 cron 交给 `tasks.cron`。
+- `src/entry.py` 只做运行时胶水：把 Worker 的 fetch 转成 ASGI，把 `request.cf` 里的 geo 字段（百分号编码后）补成请求头，把 cron 交给 `tasks.cron`。
 - `src/api/app.py` 只做应用装配：CORS、统一响应、异常处理、路由挂载。业务逻辑不写在这里。
 - 请求的「HTTP 外壳」在 `api/`，「领域规则」在 `services/`，「I/O 适配」在 `infra/`，「纯规则」在 `core/`。
 

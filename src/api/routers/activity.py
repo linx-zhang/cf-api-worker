@@ -15,6 +15,8 @@ would only produce a different answer.
 
 from __future__ import annotations
 
+from urllib.parse import unquote
+
 from fastapi import APIRouter, Depends, Request, status
 from fastapi.responses import JSONResponse
 
@@ -58,27 +60,38 @@ VISITOR_RATE_LIMIT_SECONDS = 30
 _UNKNOWN_COUNTRIES = frozenset({"", "XX", "T1"})
 
 
+def _geo_header(request: Request, name: str) -> str | None:
+    """One ``x-cf-*`` header, decoded back into text.
+
+    ``entry.py`` percent-encodes these before putting them on the request, because
+    header values travel as byte strings and the ASGI adapter decodes them as
+    latin-1 — a raw "Dhangaḍhi̇̄" or "深圳市" would come back as mojibake. Old rows
+    written before that fix are untouched here (they were already stored broken).
+    """
+    raw = request.headers.get(name)
+    if not raw:
+        return None
+    return unquote(raw).strip() or None
+
+
 def _network_context(request: Request) -> dict[str, str | None]:
     """ip + geo as seen by Cloudflare for this request.
 
     ``x-cf-*`` headers are injected by ``entry.py`` from ``request.cf``
-    (city/region are not available as plain headers). ``cf-ipcountry`` is
-    Cloudflare's own header and stays as the fallback for country.
+    (city/region are not available as plain headers) and are percent-encoded
+    there; see :func:`_geo_header`. ``cf-ipcountry`` is Cloudflare's own header
+    and stays as the fallback for country.
     """
     country = (
-        (
-            request.headers.get("x-cf-country")
-            or request.headers.get("cf-ipcountry")
-            or ""
-        )
+        (_geo_header(request, "x-cf-country") or request.headers.get("cf-ipcountry") or "")
         .strip()
         .upper()
     )
     return {
         "ip": client_ip(request),
         "country": None if country in _UNKNOWN_COUNTRIES else country[:2],
-        "region": (request.headers.get("x-cf-region") or "").strip() or None,
-        "city": (request.headers.get("x-cf-city") or "").strip() or None,
+        "region": _geo_header(request, "x-cf-region"),
+        "city": _geo_header(request, "x-cf-city"),
     }
 
 

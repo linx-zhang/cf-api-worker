@@ -166,6 +166,8 @@ Why these limits rather than a WAF rule: the endpoint must stay open to record a
 
 Every event — signed-in or anonymous — stores the network context seen at request time: `ip`, `country`, `region`, `city`. Country comes from Cloudflare's `cf-ipcountry` header; city and region exist only inside `request.cf`, which `workers.asgi` does not forward into the ASGI scope, so `src/entry.py` re-emits the request with `x-cf-country` / `x-cf-region` / `x-cf-city` / `x-cf-colo` headers. That clone is wrapped in `try/except` and falls back to the untouched request: if it ever fails, country still arrives and city/region are simply absent. Nothing is reverse-geocoded later — the answer that matters is where the request was seen from.
 
+Those header values are percent-encoded on the way in (`encodeURIComponent` in `entry.py`) and unquoted on the way out (`api/routers/activity.py::_geo_header`). Header values travel as byte strings and the ASGI adapter decodes them as latin-1, so a raw UTF-8 name would be stored double-encoded — `Póvoa de Varzim` landed in D1 as `PÃ³voa de Varzim` before this was fixed. `scripts/repair_geo_mojibake.py` repairs such rows in place (`--apply` writes, bare run only lists).
+
 `activity_events.user_id` is therefore nullable. SQLite cannot drop `NOT NULL`, so `0012` rebuilds the table (create → copy → drop → rename → recreate three indexes); historical rows keep `NULL` geo because that data never existed and inventing it would be worse than a gap.
 
 ### Activity analytics: `GET /admin/analytics/summary`

@@ -10,6 +10,11 @@ from tasks.cron import run_cron
 # Cloudflare geo fields re-emitted as request headers. Country is also sent by
 # Cloudflare itself as ``cf-ipcountry``; city and region exist only inside
 # ``request.cf``, which the ASGI adapter does not forward into the scope.
+#
+# Values are percent-encoded (``encodeURIComponent``) on the way in: HTTP header
+# values are byte strings, and the ASGI adapter decodes them as latin-1, so a raw
+# UTF-8 name like "Dhangadhi" with diacritics or "深圳市" would arrive as
+# mojibake ("Dhanga\u00e1\u00b8\u008dhi"). ``api.routers.activity`` unquotes them again.
 _GEO_HEADERS = (
     ("x-cf-country", "country"),
     ("x-cf-region", "region"),
@@ -42,7 +47,7 @@ def _with_geo_headers(request):
         for header, field in _GEO_HEADERS:
             value = getattr(cf, field, None)
             if value:
-                headers.set(header, str(value))
+                headers.set(header, js.encodeURIComponent(str(value)))
         init = js.Object.new()
         init.headers = headers
         return js.Request.new(request.js_object, init)
