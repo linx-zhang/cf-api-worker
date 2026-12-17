@@ -20,6 +20,8 @@ push `main`、PR、手动触发会跑 `.github/workflows/ci.yml`：`uv sync --fr
 
 用例数量、路由行数**以命令输出为准**，不要把文档里的旧数字当闸门。
 
+**提交信息禁止带 AI 工具署名 trailer**：`Co-authored-by: Grok Build`、`Cursor`、`Claude` 这类尾行一律不许写，作者只保留 `Linx <133340140+linx-zhang@users.noreply.github.com>`。提交前扫一眼 `git log -1 --pretty=%B`；已经进了 main 只能 amend + `git push --force-with-lease` 重写历史。
+
 **工具链**：`UV_PYTHON=3.14`；**uv ≥ 0.13.4**（`pywrangler` 硬性要求；系统 uv 偏旧时升级或把新版 uv 放在 PATH 前面）。
 
 ### Linux / bash
