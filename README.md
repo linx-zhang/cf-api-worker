@@ -9,7 +9,7 @@ Migrations (migrations/, applied in filename order via wrangler d1 migrations ap
 Schema: migrations/ is the single source of truth for the database shape. docs/schema.md is a GENERATED view of the live D1 structure (tables, columns, types, nullability, defaults, PK, indexes, foreign keys) meant for humans and LLMs to read, because there is no ORM to describe the tables in code. Never hand-edit docs/schema.md; regenerate it with `npm run schema` after every migration and commit both.
 Maintenance: after any context reset, read `ARCHITECTURE.md` for the layer map and the "Maintenance checklist" section before changing the schema or adding a route - migrations, docs/schema.md, docs/api.md and the README migration table have to move together. `scripts/check-layers.py` enforces the one-way import direction (`core <- infra <- services <- api/tasks`); CI runs it after ruff.
 D1 binding: env.DB -> database name api-worker-db (configured in wrangler.jsonc).
-Commands: npx wrangler dev (local), npx wrangler d1 migrations apply api-worker-db --local|--remote, npx wrangler deploy, npx wrangler types. JWT_SECRET comes from .dev.vars locally and from a Worker secret in production.
+Commands: npx wrangler / pywrangler dev (local), npx wrangler d1 migrations apply api-worker-db --local|--remote, uv run --frozen pywrangler deploy (not plain npx wrangler deploy), npx wrangler types. JWT_SECRET comes from .dev.vars locally and from a Worker secret in production. Local empty DB: npm run seed:local (invite LOCAL-DEV-BOOT). Ops detail: AGENTS.md.
 Conventions: soft delete via deleted_at on users/posts/comments; author display name resolves as nickname -> "first_name last_name" -> email local part, masked as "已注销" for deleted accounts; registration and admin-chosen reset passwords reject weak values with weak_password (422), while login is deliberately exempt; POST /activity is throttled to one batch per user per 10 seconds (429 rate_limited). A batch containing page_leave gets one extra chance per window, and only when that user's previous page_leave is already one window old; repeated page_leave then hits the same 429. POST /posts/batch-delete soft deletes 1-50 ids and reports per-id failures.
 -->
 
@@ -317,26 +317,28 @@ So the file that could drift is checked rather than trusted. `scripts/check-api-
 
 ```bash
 npx wrangler d1 migrations apply api-worker-db --local
-npx wrangler dev
+npm run seed:local          # optional: admin invite LOCAL-DEV-BOOT (local D1 only)
+uv run --frozen pywrangler dev
 ```
 
-`.dev.vars` must contain `JWT_SECRET` for local runs (it is git-ignored). The local D1 state lives under `.wrangler/` and is not committed.
+`.dev.vars` must contain `JWT_SECRET` for local runs (it is git-ignored). The local D1 state lives under `.wrangler/` and is not committed. Requires **uv ≥ 0.13.4** and **Python 3.14** (`UV_PYTHON=3.14`). Ops detail: [`AGENTS.md`](AGENTS.md).
 
 Lint and format:
 
 ```bash
-uv run ruff check .
-uv run ruff format --check .
+uv run --frozen ruff check src tests scripts
+uv run --frozen ruff format --check src tests scripts
 ```
 
 ## Deploy
 
 ```bash
-npx wrangler d1 migrations apply api-worker-db --remote
-npx wrangler deploy
+# confirm migrations if you added any (no --yes; pipe yes)
+yes | npx wrangler d1 migrations apply api-worker-db --remote
+uv run --frozen pywrangler deploy
 ```
 
-`JWT_SECRET` in production is a Worker secret, not a `vars` entry. After changing bindings in `wrangler.jsonc`, regenerate types with `npx wrangler types`.
+`JWT_SECRET` in production is a Worker secret, not a `vars` entry. After changing bindings in `wrangler.jsonc`, regenerate types with `npx wrangler types`. Prefer `pywrangler deploy` over plain `npx wrangler deploy` for this Python Worker.
 
 ## Maintenance checklist (read this after a context reset)
 
