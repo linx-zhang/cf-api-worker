@@ -455,6 +455,10 @@ CONSUMABLE_NOTE_MAX = 200
 CONSUMABLE_UNIT_MAX = 8
 CONSUMABLE_LEAD_DAYS_MAX = 60
 CONSUMABLE_EXPECTED_DAYS_MAX = 3650
+# GET /consumables/{id}/cycles：每件最多返回这么多条（新的在前），更早的历史仍留在库里
+CONSUMABLE_CYCLES_HISTORY_LIMIT = 100
+# list / 派生 suggested_days：每件只取最近这么多轮「已结束」周期
+CONSUMABLE_RECENT_CYCLES_FOR_SUGGESTION = 2
 
 ConsumableCategory = Literal["paper", "clean", "food", "pet", "other"]
 

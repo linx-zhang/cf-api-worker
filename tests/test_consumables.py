@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 
+from api.models import CONSUMABLE_CYCLES_HISTORY_LIMIT
 from core.constants import CODE_CONFLICT, CODE_NOT_FOUND, CODE_VALIDATION_ERROR
 
 
@@ -210,3 +211,81 @@ def test_deleted_items_leave_the_list(api):
     assert api.delete(f"/api/consumables/{item['id']}", token=token).status == 200
     rows = api.get("/api/consumables", token=token).data["items"]
     assert rows == []
+
+
+def test_cycle_history_is_capped_at_100(api):
+    _, token = _bearer(api)
+    today = date.today()
+    item = _create(api, token, started_on=today.isoformat(), expected_days=7).data
+    item_id = item["id"]
+    assert (
+        api.post(
+            f"/api/consumables/{item_id}/finish",
+            {"ended_on": today.isoformat()},
+            token=token,
+        ).status
+        == 200
+    )
+    # 再塞 110 轮已结束周期（加上刚关掉的那一轮 > 100）
+    for i in range(110):
+        started = today - timedelta(days=200 - i)
+        ended = started + timedelta(days=1)
+        api.execute(
+            "INSERT INTO consumable_cycles "
+            "(item_id, started_on, ended_on, expected_days) VALUES (?, ?, ?, 7)",
+            (item_id, started.isoformat(), ended.isoformat()),
+        )
+    rows = api.get(f"/api/consumables/{item_id}/cycles", token=token).data["items"]
+    assert len(rows) == CONSUMABLE_CYCLES_HISTORY_LIMIT
+    assert rows[0]["started_on"] >= rows[-1]["started_on"]
+
+
+def test_list_suggested_days_only_uses_the_latest_two_closed_cycles(api):
+    """list 路径即便库里有很多旧轮，也只按最近两轮算 suggested_days。"""
+    _, token = _bearer(api)
+    today = date.today()
+    item = _create(api, token, started_on=today.isoformat(), expected_days=7).data
+    item_id = item["id"]
+    api.post(
+        f"/api/consumables/{item_id}/finish",
+        {"ended_on": today.isoformat()},
+        token=token,
+    )
+    # 丢掉创建 自带的那一轮，只保留下面可控的数据
+    api.execute(
+        "UPDATE consumable_cycles SET deleted_at = datetime('now') WHERE item_id = ?",
+        (item_id,),
+    )
+    # 旧轮：很长（若被误算进均值会明显偏大）
+    for i in range(50):
+        started = today - timedelta(days=900 - i * 10)
+        ended = started + timedelta(days=30)
+        api.execute(
+            "INSERT INTO consumable_cycles "
+            "(item_id, started_on, ended_on, expected_days) VALUES (?, ?, ?, 30)",
+            (item_id, started.isoformat(), ended.isoformat()),
+        )
+    # 最近两轮：10 天、12 天 → suggested = round((12+10)/2) = 11
+    api.execute(
+        "INSERT INTO consumable_cycles "
+        "(item_id, started_on, ended_on, expected_days) VALUES (?, ?, ?, 10)",
+        (
+            item_id,
+            (today - timedelta(days=30)).isoformat(),
+            (today - timedelta(days=20)).isoformat(),
+        ),
+    )
+    api.execute(
+        "INSERT INTO consumable_cycles "
+        "(item_id, started_on, ended_on, expected_days) VALUES (?, ?, ?, 12)",
+        (
+            item_id,
+            (today - timedelta(days=15)).isoformat(),
+            (today - timedelta(days=3)).isoformat(),
+        ),
+    )
+    row = api.get(f"/api/consumables?today={today.isoformat()}", token=token).data[
+        "items"
+    ][0]
+    assert row["last_days"] == 12
+    assert row["suggested_days"] == 11

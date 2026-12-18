@@ -81,7 +81,7 @@ Base URL：`https://linx-api-78i.pages.dev`（生产）。CORS `allow_origins=["
 | POST | `/api/consumables` | 登录 | `{name 1-40, category?, unit? ≤8, quantity? ≥0, lead_days? 0-60, note? ≤200, started_on?, expected_days? 1-3650}`；同时开第一轮 | 201 `ConsumableOut` |
 | PATCH | `/api/consumables/{item_id}` | 本人 | `{name?, category?, unit?, quantity?, lead_days?, note?}`，至少一项；三个可空字段显式传 `null` 即清空 | `ConsumableOut` |
 | DELETE | `/api/consumables/{item_id}` | 本人 | — | `{id}`（连带软删所有周期） |
-| GET | `/api/consumables/{item_id}/cycles` | 本人 | — | `{items: ConsumableCycleOut[]}`，新的在前，含进行中那轮 |
+| GET | `/api/consumables/{item_id}/cycles` | 本人 | — | `{items: ConsumableCycleOut[]}`，新的在前，含进行中那轮；每件最多 100 条（`CONSUMABLE_CYCLES_HISTORY_LIMIT`），更早的仍留库不返回 |
 | POST | `/api/consumables/{item_id}/cycles` | 本人 | `{started_on, expected_days?, note?}`；已有进行中周期返回 409 | 201 `ConsumableOut` |
 | POST | `/api/consumables/{item_id}/finish` | 本人 | `{ended_on?}`，缺省 UTC 今天；`ended_on < started_on` 返回 422；没有进行中周期返回 409 | `ConsumableOut` |
 | PATCH | `/api/consumables/{item_id}/cycles/{cycle_id}` | 本人 | `{started_on?, ended_on?, expected_days?, note?}`；`ended_on: null` 即撤回「用完」，但若还有另一轮开着返回 409 | `ConsumableOut` |

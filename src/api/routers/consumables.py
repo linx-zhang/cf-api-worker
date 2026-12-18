@@ -17,6 +17,8 @@ from fastapi.responses import JSONResponse
 
 from api.deps import get_current_user, get_db
 from api.models import (
+    CONSUMABLE_CYCLES_HISTORY_LIMIT,
+    CONSUMABLE_RECENT_CYCLES_FOR_SUGGESTION,
     ConsumableCycleOut,
     ConsumableIn,
     ConsumableOut,
@@ -128,23 +130,30 @@ async def _open_cycles(db: Database, item_ids: list[int]) -> dict[int, dict]:
 
 
 async def _recent_cycles(db: Database, item_ids: list[int]) -> dict[int, list[dict]]:
-    """每个物品最近两轮已完成的周期，用来算「实际多久用完」。"""
+    """每个物品最近 N 轮已完成的周期，用来算「实际多久用完」。
+
+    在 SQL 里按 ``item_id`` 截断，避免 list 时把几百轮历史全扫进内存再丢。
+    """
     if not item_ids:
         return {}
     placeholders = ", ".join("?" for _ in item_ids)
+    limit = int(CONSUMABLE_RECENT_CYCLES_FOR_SUGGESTION)
     rows = await db.fetch_all(
-        f"SELECT {_CYCLE_COLUMNS} FROM consumable_cycles c "
-        f"WHERE c.item_id IN ({placeholders}) "
-        "AND c.ended_on IS NOT NULL AND c.deleted_at IS NULL "
-        "ORDER BY c.ended_on DESC, c.id DESC",
+        "SELECT id, item_id, started_on, ended_on, expected_days, note, "
+        "created_at, updated_at FROM ("
+        f"  SELECT {_CYCLE_COLUMNS}, "
+        "  ROW_NUMBER() OVER ("
+        "    PARTITION BY c.item_id ORDER BY c.ended_on DESC, c.id DESC"
+        "  ) AS rn "
+        "  FROM consumable_cycles c "
+        f"  WHERE c.item_id IN ({placeholders}) "
+        "  AND c.ended_on IS NOT NULL AND c.deleted_at IS NULL"
+        f") WHERE rn <= {limit}",
         item_ids,
     )
     grouped: dict[int, list[dict]] = {}
     for row in rows:
-        item_id = int(row["item_id"])
-        bucket = grouped.setdefault(item_id, [])
-        if len(bucket) < 2:
-            bucket.append(row)
+        grouped.setdefault(int(row["item_id"]), []).append(row)
     return grouped
 
 
@@ -348,12 +357,13 @@ async def list_cycles(
     user: dict = Depends(get_current_user),
     db: Database = Depends(get_db),
 ) -> JSONResponse:
-    """周期历史：新的在前，包含进行中的那一轮。"""
+    """周期历史：新的在前，含进行中那一轮；每件最多 ``CONSUMABLE_CYCLES_HISTORY_LIMIT`` 条。"""
     await _get_item(db, item_id, user["id"])
     rows = await db.fetch_all(
         f"SELECT {_CYCLE_COLUMNS} FROM consumable_cycles c "
         "WHERE c.item_id = ? AND c.deleted_at IS NULL "
-        "ORDER BY c.started_on DESC, c.id DESC",
+        "ORDER BY c.started_on DESC, c.id DESC "
+        f"LIMIT {int(CONSUMABLE_CYCLES_HISTORY_LIMIT)}",
         (item_id,),
     )
     return success(
